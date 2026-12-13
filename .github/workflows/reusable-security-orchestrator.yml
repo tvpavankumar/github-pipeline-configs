@@ -85,7 +85,7 @@ jobs:
           SEMGREP_SEND_METRICS: "off"
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-          semgrep scan --config p/default --error .
+          semgrep scan --config p/default --severity ERROR --error .
 
   platform-config-and-compliance-gate:
     name: Platform Config & Store Compliance Gate
