@@ -1,0 +1,102 @@
+# ==============================================================================
+# Reusable GitLab CI Security & Compliance Pipeline
+# Managed by: tvpavankumar/github-pipeline-configs
+#
+# Include in any project's `.gitlab-ci.yml`:
+#   include:
+#     - remote: "https://raw.githubusercontent.com/tvpavankumar/github-pipeline-configs/main/gitlab/reusable-security.yml"
+#
+#   variables:
+#     CHECK_NO_GMS: "true"
+#     CHECK_NO_CLOUD_WEBRTC: "true"
+#     CHECK_NO_PAYMENT_LINKS: "true"
+#     TRIVY_SEVERITY: "HIGH,CRITICAL"
+# ==============================================================================
+
+stages:
+  - security
+
+variables:
+  CHECK_NO_GMS: "false"
+  CHECK_NO_CLOUD_WEBRTC: "false"
+  CHECK_NO_PAYMENT_LINKS: "false"
+  RUN_SEMGREP: "true"
+  TRIVY_SEVERITY: "HIGH,CRITICAL"
+  SEC_VERIFY_REPO_URL: "https://github.com/tvpavankumar/github-pipeline-configs.git"
+  SEC_VERIFY_REF: "main"
+
+sec-verify:
+  stage: security
+  image: rust:1-slim
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      set -euo pipefail
+      if command -v sec-verify >/dev/null 2>&1; then
+        SEC_BIN="$(command -v sec-verify)"
+      elif [ -f "./rust-verifier/Cargo.toml" ]; then
+        cargo build --release --manifest-path ./rust-verifier/Cargo.toml
+        SEC_BIN="./rust-verifier/target/release/sec-verify"
+      else
+        apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+        git clone --depth 1 --branch "$SEC_VERIFY_REF" "$SEC_VERIFY_REPO_URL" /tmp/pipeline-configs
+        cargo build --release --manifest-path /tmp/pipeline-configs/rust-verifier/Cargo.toml
+        SEC_BIN="/tmp/pipeline-configs/rust-verifier/target/release/sec-verify"
+      fi
+
+      EXTRA_FLAGS=""
+      if [ "$CHECK_NO_GMS" = "true" ] && [ "$CHECK_NO_CLOUD_WEBRTC" = "true" ] && [ "$CHECK_NO_PAYMENT_LINKS" = "true" ]; then
+        EXTRA_FLAGS="--twincast"
+      fi
+
+      "$SEC_BIN" all --repo "$CI_PROJECT_DIR" --skip-tests $EXTRA_FLAGS
+
+      # Granular opt-in compliance gates when toggled individually
+      EXCLUDE_ARGS="--exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.github --exclude-dir=test --exclude-dir=tests --exclude-dir=androidTest"
+      if [ "$CHECK_NO_GMS" = "true" ]; then
+        if grep -rnI $EXCLUDE_ARGS 'com\.google\.android\.gms' . | grep -viE 'compliance:ignore|sast:ignore'; then
+          echo "[FAIL] Forbidden GMS reference detected while CHECK_NO_GMS=true" >&2
+          exit 1
+        fi
+      fi
+      if [ "$CHECK_NO_CLOUD_WEBRTC" = "true" ]; then
+        if grep -rniIE $EXCLUDE_ARGS '\b(stun|turn):' . | grep -viE 'compliance:ignore|sast:ignore'; then
+          echo "[FAIL] Forbidden STUN/TURN reference detected while CHECK_NO_CLOUD_WEBRTC=true" >&2
+          exit 1
+        fi
+      fi
+      if [ "$CHECK_NO_PAYMENT_LINKS" = "true" ]; then
+        if grep -rniIE $EXCLUDE_ARGS '\b(paypal|buymeacoffee|razorpay)\b' . | grep -viE 'compliance:ignore|sast:ignore'; then
+          echo "[FAIL] Forbidden external payment link detected while CHECK_NO_PAYMENT_LINKS=true" >&2
+          exit 1
+        fi
+      fi
+
+gitleaks:
+  stage: security
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - gitleaks detect --source . --redact --verbose
+
+trivy:
+  stage: security
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy fs --scanners vuln,secret,misconfig --severity "$TRIVY_SEVERITY" --ignore-unfixed --exit-code 1 .
+
+semgrep:
+  stage: security
+  image: semgrep/semgrep
+  variables:
+    SEMGREP_SEND_METRICS: "off"
+  rules:
+    - if: '$RUN_SEMGREP == "true"'
+  script:
+    - semgrep scan --config auto --error .

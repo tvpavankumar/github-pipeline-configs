@@ -1,0 +1,218 @@
+name: Reusable Security & Compliance Orchestrator
+
+on:
+  workflow_call:
+    inputs:
+      check_no_gms:
+        description: "Fail if Google Mobile Services (com.google.android.gms) references are found (for FireOS / GMS-free builds)"
+        required: false
+        type: boolean
+        default: false
+      check_no_cloud_webrtc:
+        description: "Fail if cloud STUN/TURN signaling URLs (stun:/turn:) are found (for strictly local LAN apps)"
+        required: false
+        type: boolean
+        default: false
+      check_no_payment_links:
+        description: "Fail if external payment links (paypal, buymeacoffee, razorpay) are found (store IAP compliance)"
+        required: false
+        type: boolean
+        default: false
+      run_semgrep:
+        description: "Run Semgrep SAST static analysis job"
+        required: false
+        type: boolean
+        default: true
+      trivy_severity:
+        description: "Comma-separated Trivy severity threshold"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret detection
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-cve-scan:
+    name: Dependency & Misconfig Scan (Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret,misconfig"
+          severity: ${{ inputs.trivy_severity }}
+          ignore-unfixed: true
+          exit-code: "1"
+
+  sast-scan:
+    name: SAST Code Scan (Semgrep)
+    if: ${{ inputs.run_semgrep }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST scan
+        env:
+          SEMGREP_SEND_METRICS: "off"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          semgrep scan --config auto --error .
+
+  platform-config-and-compliance-gate:
+    name: Platform Config & Store Compliance Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit platform configs and compliance gates
+        shell: bash
+        env:
+          CHECK_NO_GMS: ${{ inputs.check_no_gms }}
+          CHECK_NO_CLOUD_WEBRTC: ${{ inputs.check_no_cloud_webrtc }}
+          CHECK_NO_PAYMENT_LINKS: ${{ inputs.check_no_payment_links }}
+        run: |
+          set -euo pipefail
+          FAILURES=0
+
+          fail() {
+            echo "::error::$1"
+            FAILURES=$((FAILURES + 1))
+          }
+
+          warn() {
+            echo "::warning::$1"
+          }
+
+          echo "=== 1. iOS Info.plist ATS Check ==="
+          while IFS= read -r -d '' plist; do
+            if python3 - "$plist" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+          sys.exit(0 if re.search(r"<key>\s*NSAllowsArbitraryLoads\s*</key>\s*<true\s*/>", text) else 1)
+          PY
+            then
+              fail "iOS Info.plist enables NSAllowsArbitraryLoads=<true/>: $plist"
+            fi
+          done < <(find . -name "Info.plist" -not -path "*/.git/*" -not -path "*/build/*" -not -path "*/DerivedData/*" -not -path "*/Pods/*" -print0)
+
+          echo "=== 2. AndroidManifest.xml Hardening Check ==="
+          while IFS= read -r -d '' manifest; do
+            if grep -Eq 'android:debuggable[[:space:]]*=[[:space:]]*"true"' "$manifest"; then
+              fail "AndroidManifest.xml sets android:debuggable=\"true\": $manifest"
+            fi
+            if grep -Eq 'android:allowBackup[[:space:]]*=[[:space:]]*"true"' "$manifest"; then
+              fail "AndroidManifest.xml sets android:allowBackup=\"true\": $manifest"
+            fi
+          done < <(find . -name "AndroidManifest.xml" -not -path "*/.git/*" -not -path "*/build/*" -not -path "*/androidTest/*" -not -path "*/test/*" -print0)
+
+          echo "=== 3. Web Content-Security-Policy Check ==="
+          for html in "./public/index.html" "./index.html"; do
+            if [ -f "$html" ]; then
+              if ! grep -Eiq 'http-equiv[[:space:]]*=[[:space:]]*["'\'']Content-Security-Policy["'\'']' "$html"; then
+                warn "Web entry HTML is missing a Content-Security-Policy <meta> tag: $html"
+              fi
+            fi
+          done
+
+          echo "=== 4. Android Release Debug-Signing Fallback Check ==="
+          for gradle in "./app/build.gradle.kts" "./app/build.gradle"; do
+            if [ -f "$gradle" ]; then
+              if python3 - "$gradle" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+          m = re.search(r'(?:getByName\s*\(\s*"release"\s*\)|create\s*\(\s*"release"\s*\)|\brelease\s*)\s*\{', text)
+          if not m:
+              sys.exit(1)
+          start = m.end()
+          depth = 1
+          i = start
+          while i < len(text) and depth > 0:
+              if text[i] == '{':
+                  depth += 1
+              elif text[i] == '}':
+                  depth -= 1
+              i += 1
+          body = text[start:i]
+          bad = bool(re.search(r'signingConfigs\.getByName\s*\(\s*["\']debug["\']\s*\)|signingConfig\s*=?\s*signingConfigs\.debug\b', body))
+          sys.exit(0 if bad else 1)
+          PY
+              then
+                fail "Android release buildType falls back to debug signingConfig: $gradle"
+              fi
+            fi
+          done
+
+          EXCLUDE_ARGS=(
+            --exclude-dir=.git
+            --exclude-dir=.gradle
+            --exclude-dir=build
+            --exclude-dir=node_modules
+            --exclude-dir=.github
+            --exclude-dir=dist
+            --exclude-dir=out
+            --exclude-dir=Pods
+            --exclude-dir=DerivedData
+            --exclude-dir=test
+            --exclude-dir=tests
+            --exclude-dir=androidTest
+          )
+
+          if [ "$CHECK_NO_GMS" = "true" ]; then
+            echo "=== 5. Compliance Gate: No Google Mobile Services (GMS) ==="
+            if grep -rnI "${EXCLUDE_ARGS[@]}" 'com\.google\.android\.gms' . | grep -viE 'compliance:ignore|sast:ignore'; then
+              fail "Forbidden GMS reference (com.google.android.gms) detected while check_no_gms=true"
+            fi
+          fi
+
+          if [ "$CHECK_NO_CLOUD_WEBRTC" = "true" ]; then
+            echo "=== 6. Compliance Gate: No Cloud WebRTC (STUN/TURN) ==="
+            if grep -rniIE "${EXCLUDE_ARGS[@]}" '\b(stun|turn):' . | grep -viE 'compliance:ignore|sast:ignore'; then
+              fail "Forbidden STUN/TURN reference detected while check_no_cloud_webrtc=true"
+            fi
+          fi
+
+          if [ "$CHECK_NO_PAYMENT_LINKS" = "true" ]; then
+            echo "=== 7. Compliance Gate: No External Payment Links ==="
+            if grep -rniIE "${EXCLUDE_ARGS[@]}" '\b(paypal|buymeacoffee|razorpay)\b' . | grep -viE 'compliance:ignore|sast:ignore'; then
+              fail "Forbidden external payment link detected while check_no_payment_links=true"
+            fi
+          fi
+
+          if [ "$FAILURES" -gt 0 ]; then
+            echo "Platform config & compliance gate failed with $FAILURES blocking issue(s)."
+            exit 1
+          fi
+
+          echo "Platform config & compliance gate passed cleanly."

@@ -1,0 +1,119 @@
+#!/usr/bin/env sh
+# ==============================================================================
+# Centralized Pre-Push Verification Git Hook
+# Managed by: tvpavankumar/github-pipeline-configs
+#
+# Execution priority:
+#   1. Compiled Rust CLI (`sec-verify`) — fast, cross-OS, zero-dependency
+#   2. Fallback PowerShell orchestrator (`scripts/security/verify-all.ps1`)
+#
+# Override config repo location with environment variable:
+#   GITHUB_PIPELINE_CONFIGS_DIR=/path/to/github-pipeline-configs
+# ==============================================================================
+
+set -u
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DEFAULT_PIPELINE_DIR="C:/Projects/github/tvpavankumar/github-pipeline-configs"
+
+# Resolve github-pipeline-configs root directory
+REPO_PIPELINE=""
+if [ -n "${GITHUB_PIPELINE_CONFIGS_DIR:-}" ] && [ -d "${GITHUB_PIPELINE_CONFIGS_DIR%/}" ]; then
+    REPO_PIPELINE="${GITHUB_PIPELINE_CONFIGS_DIR%/}"
+elif [ -d "$HOOK_DIR/../rust-verifier" ] || [ -f "$HOOK_DIR/../scripts/security/verify-all.ps1" ]; then
+    REPO_PIPELINE="$(CDPATH= cd -- "$HOOK_DIR/.." && pwd)"
+elif [ -d "$DEFAULT_PIPELINE_DIR" ]; then
+    REPO_PIPELINE="$DEFAULT_PIPELINE_DIR"
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Prefer compiled Rust binary (`sec-verify`)
+# ------------------------------------------------------------------------------
+SEC_VERIFY_BIN=""
+if [ -n "$REPO_PIPELINE" ] && [ -x "$REPO_PIPELINE/rust-verifier/target/release/sec-verify.exe" ]; then
+    SEC_VERIFY_BIN="$REPO_PIPELINE/rust-verifier/target/release/sec-verify.exe"
+elif [ -n "$REPO_PIPELINE" ] && [ -f "$REPO_PIPELINE/rust-verifier/target/release/sec-verify.exe" ]; then
+    SEC_VERIFY_BIN="$REPO_PIPELINE/rust-verifier/target/release/sec-verify.exe"
+elif [ -n "$REPO_PIPELINE" ] && [ -x "$REPO_PIPELINE/rust-verifier/target/release/sec-verify" ]; then
+    SEC_VERIFY_BIN="$REPO_PIPELINE/rust-verifier/target/release/sec-verify"
+elif command -v sec-verify >/dev/null 2>&1; then
+    SEC_VERIFY_BIN="$(command -v sec-verify)"
+fi
+
+if [ -n "$SEC_VERIFY_BIN" ]; then
+    TARGET_REPO="$REPO_ROOT"
+    case "$SEC_VERIFY_BIN" in
+        *.exe)
+            if command -v cygpath >/dev/null 2>&1; then
+                TARGET_REPO="$(cygpath -w "$REPO_ROOT")"
+            fi
+            ;;
+    esac
+
+    "$SEC_VERIFY_BIN" all --repo "$TARGET_REPO"
+    EXIT_CODE=$?
+    RERUN_CMD="\"$SEC_VERIFY_BIN\" all --repo \"$TARGET_REPO\""
+else
+    # --------------------------------------------------------------------------
+    # 2. Fallback to PowerShell orchestrator (scripts/security/verify-all.ps1)
+    # --------------------------------------------------------------------------
+    ORCHESTRATOR=""
+    if [ -n "$REPO_PIPELINE" ] && [ -f "$REPO_PIPELINE/scripts/security/verify-all.ps1" ]; then
+        ORCHESTRATOR="$REPO_PIPELINE/scripts/security/verify-all.ps1"
+    elif [ -f "$DEFAULT_PIPELINE_DIR/scripts/security/verify-all.ps1" ]; then
+        ORCHESTRATOR="$DEFAULT_PIPELINE_DIR/scripts/security/verify-all.ps1"
+    fi
+
+    if [ -z "$ORCHESTRATOR" ]; then
+        echo "======================================================================" >&2
+        echo "[PRE-PUSH ERROR] Could not locate 'sec-verify' or 'verify-all.ps1'." >&2
+        echo "Build Rust CLI:  cd \"$DEFAULT_PIPELINE_DIR/rust-verifier\" && cargo build --release" >&2
+        echo "Or set GITHUB_PIPELINE_CONFIGS_DIR to your github-pipeline-configs path." >&2
+        echo "======================================================================" >&2
+        exit 1
+    fi
+
+    PS_ORCHESTRATOR="$ORCHESTRATOR"
+    PS_REPO_ROOT="$REPO_ROOT"
+    if command -v cygpath >/dev/null 2>&1; then
+        PS_ORCHESTRATOR="$(cygpath -w "$ORCHESTRATOR")"
+        PS_REPO_ROOT="$(cygpath -w "$REPO_ROOT")"
+    fi
+
+    if command -v powershell.exe >/dev/null 2>&1; then
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PS_ORCHESTRATOR" -RepoPath "$PS_REPO_ROOT"
+        EXIT_CODE=$?
+        RERUN_CMD="powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$PS_ORCHESTRATOR\" -RepoPath \"$PS_REPO_ROOT\""
+    elif command -v pwsh >/dev/null 2>&1; then
+        pwsh -NoProfile -ExecutionPolicy Bypass -File "$ORCHESTRATOR" -RepoPath "$REPO_ROOT"
+        EXIT_CODE=$?
+        RERUN_CMD="pwsh -NoProfile -ExecutionPolicy Bypass -File \"$ORCHESTRATOR\" -RepoPath \"$REPO_ROOT\""
+    else
+        echo "======================================================================" >&2
+        echo "[PRE-PUSH ERROR] Neither compiled 'sec-verify' nor PowerShell was found." >&2
+        echo "Build 'sec-verify' with: cargo build --release (inside rust-verifier/)" >&2
+        echo "======================================================================" >&2
+        exit 1
+    fi
+fi
+
+if [ "$EXIT_CODE" -ne 0 ]; then
+    echo "" >&2
+    echo "======================================================================" >&2
+    echo "  GIT PUSH BLOCKED: Security / verification checks failed (exit $EXIT_CODE)" >&2
+    echo "======================================================================" >&2
+    echo "  How to fix:" >&2
+    echo "    1. Review the [FAIL] items printed above." >&2
+    echo "    2. Fix secrets, CVEs, SAST findings, config issues, or failing tests." >&2
+    echo "    3. Re-run manually to confirm:" >&2
+    echo "         $RERUN_CMD" >&2
+    echo "    4. Commit your fixes and run 'git push' again." >&2
+    echo "" >&2
+    echo "  Emergency bypass (use ONLY when justified):" >&2
+    echo "    git push --no-verify" >&2
+    echo "======================================================================" >&2
+    exit "$EXIT_CODE"
+fi
+
+exit 0

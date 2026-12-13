@@ -1,0 +1,73 @@
+name: Reusable MergeGate 4-Stage Verification Workflow
+
+on:
+  workflow_call:
+    inputs:
+      min_coverage:
+        description: "Hard minimum test coverage percentage (e.g. 80)"
+        required: false
+        type: number
+        default: 80
+      heldout_vault_repo:
+        description: "Optional private GitHub repo (owner/repo) holding hidden Held-Out Vault tests"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      HELDOUT_VAULT_TOKEN:
+        description: "Read-only PAT or Deploy Token to checkout the private Held-Out Vault in CI"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  mergegate-verify:
+    name: MergeGate 4-Stage Verification & Receipt
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Target Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Checkout Centralized Pipeline Configs (MergeGate)
+        uses: actions/checkout@v4
+        with:
+          repository: tvpavankumar/github-pipeline-configs
+          ref: main
+          path: .mergegate-tools
+
+      - name: Checkout Private Held-Out Test Vault (Optional)
+        if: inputs.heldout_vault_repo != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.heldout_vault_repo }}
+          token: ${{ secrets.HELDOUT_VAULT_TOKEN }}
+          path: .heldout-vault
+
+      - name: Setup Python & Node.js
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run MergeGate 4-Stage Harness
+        run: |
+          VAULT_ARG=""
+          if [ -d ".heldout-vault" ]; then
+            VAULT_ARG="--vault .heldout-vault"
+          fi
+          python .mergegate-tools/mergegate/mergegate.py run \
+            --repo . \
+            --min-coverage "${{ inputs.min_coverage }}" \
+            $VAULT_ARG
+
+      - name: Upload 1-Screen Verification Receipt Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mergegate-verification-receipt
+          path: .mergegate-tools/mergegate/data/receipts/*.html

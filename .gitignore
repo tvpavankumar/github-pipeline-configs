@@ -1,0 +1,30 @@
+# Secrets & environment files
+.env
+.env.local
+.env.*.local
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs & temporary backups
+*.log
+*.bak
+*.bak.*
+
+# Rust & Python test/build artifacts
+target/
+rust-verifier/target/
+mergegate/data/
+__pycache__/
+.pytest_cache/
+*.pyc

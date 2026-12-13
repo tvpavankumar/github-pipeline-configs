@@ -1,0 +1,17 @@
+[package]
+name = "sec-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, cross-OS, zero-dependency security, compliance, and unit-test verifier CLI"
+
+# Pure Rust standard library (`std`) only — ZERO third-party crates!
+# Benefits:
+#   1. Instant offline builds on Windows, macOS, and Linux.
+#   2. Zero third-party supply-chain CVEs inside our own security verifier.
+#   3. Easy to read and study as pure idiomatic Rust.
+[dependencies]
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "s"
