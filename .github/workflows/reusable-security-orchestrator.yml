@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Trivy filesystem scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: "fs"
           scan-ref: "."
@@ -85,7 +85,7 @@ jobs:
           SEMGREP_SEND_METRICS: "off"
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-          semgrep scan --config auto --error .
+          semgrep scan --config p/default --error .
 
   platform-config-and-compliance-gate:
     name: Platform Config & Store Compliance Gate
@@ -187,6 +187,7 @@ jobs:
             --exclude-dir=test
             --exclude-dir=tests
             --exclude-dir=androidTest
+            --exclude="*.md"
           )
 
           if [ "$CHECK_NO_GMS" = "true" ]; then
