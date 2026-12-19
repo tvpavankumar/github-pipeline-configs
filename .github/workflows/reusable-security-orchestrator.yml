@@ -3,6 +3,11 @@ name: Reusable Security & Compliance Orchestrator
 on:
   workflow_call:
     inputs:
+      scan_full_history:
+        description: "Run Gitleaks on local Git history without calling the pull request API"
+        required: false
+        type: boolean
+        default: false
       check_no_gms:
         description: "Fail if Google Mobile Services (com.google.android.gms) references are found (for FireOS / GMS-free builds)"
         required: false
@@ -45,9 +50,28 @@ jobs:
           fetch-depth: 0
 
       - name: Run Gitleaks secret detection
+        if: ${{ !inputs.scan_full_history }}
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan full Git history with Gitleaks
+        if: ${{ inputs.scan_full_history }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d)"
+          version=8.24.3
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${version}"
+          (
+            cd "$dest"
+            curl -fsSL --retry 3 "$base/$archive" -o "$archive"
+            curl -fsSL --retry 3 "$base/gitleaks_${version}_checksums.txt" -o checksums
+            awk -v file="$archive" '$2 == file' checksums | sha256sum --check --strict -
+            tar -xzf "$archive" gitleaks
+          )
+          "$dest/gitleaks" git --redact --log-opts="--all" .
 
   dependency-cve-scan:
     name: Dependency & Misconfig Scan (Trivy)
